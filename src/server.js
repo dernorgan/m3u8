@@ -1,70 +1,59 @@
-﻿const express = require('express');
 const http = require('http');
 const path = require('path');
+const compression = require('compression');
+const express = require('express');
 const { Server } = require('socket.io');
 
-const { rooms, normalizeSourceUrl, makeRoomCode, getRoomPayload } = require('./roomStore');
+const { RoomStore, normalizeRoomCode } = require('./roomStore');
+const { normalizeSourceUrl } = require('./sourceUrl');
 const { registerHlsProxy } = require('./hlsProxy');
 const { registerSocket } = require('./socket');
 
-const app = express();
-const server = http.createServer(app);
-const io = new Server(server);
+const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 
-app.use(express.json());
-app.use(express.static(path.join(__dirname, '..', 'public')));
+function createServer(options = {}) {
+  const app = express();
+  const server = http.createServer(app);
+  const io = new Server(server, { serveClient: false });
+  const store = new RoomStore();
 
-app.get('/api/health', (_, res) => {
-  res.json({ ok: true, rooms: Object.keys(rooms).length });
-});
+  app.disable('x-powered-by');
+  app.use(compression()); // text only: video segments are skipped by content type
+  app.use(express.json({ limit: '16kb' }));
+  app.use(express.static(PUBLIC_DIR));
 
-app.post('/api/rooms', (req, res) => {
-  const sourceUrl = normalizeSourceUrl(req.body?.sourceUrl || '');
+  app.get('/api/health', (_, res) => {
+    res.json({ ok: true, rooms: store.size });
+  });
 
-  if (!sourceUrl || !sourceUrl.toLowerCase().includes('.m3u8')) {
-    return res.status(400).json({ error: 'Please enter a valid .m3u8 URL.' });
-  }
+  app.post('/api/rooms', (req, res) => {
+    const sourceUrl = normalizeSourceUrl(req.body?.sourceUrl);
 
-  let code = makeRoomCode();
+    if (!sourceUrl.toLowerCase().includes('.m3u8')) {
+      return res.status(400).json({ error: 'Please enter a valid .m3u8 URL.' });
+    }
 
-  while (rooms[code]) {
-    code = makeRoomCode();
-  }
+    return res.status(201).json({ room: store.create(sourceUrl).toPayload() });
+  });
 
-  rooms[code] = {
-    code,
-    sourceUrl,
-    hostId: null,
-    members: new Set(),
-    state: {
-      status: 'paused',
-      currentTime: 0,
-      updatedAt: Date.now(),
-    },
-  };
+  app.post('/api/rooms/join', (req, res) => {
+    const room = store.get(normalizeRoomCode(req.body?.roomCode));
 
-  return res.status(201).json({ room: getRoomPayload(code) });
-});
+    if (!room) {
+      return res.status(404).json({ error: 'Room not found.' });
+    }
 
-app.post('/api/rooms/join', (req, res) => {
-  const roomCode = (req.body?.roomCode || '').trim().toUpperCase();
-  const room = rooms[roomCode];
+    return res.json({ room: room.toPayload() });
+  });
 
-  if (!room) {
-    return res.status(404).json({ error: 'Room not found.' });
-  }
+  registerHlsProxy(app, options);
+  registerSocket(io, store, options);
 
-  return res.json({ room: getRoomPayload(roomCode) });
-});
+  app.get('*', (_, res) => {
+    res.sendFile(path.join(PUBLIC_DIR, 'index.html'));
+  });
 
-registerHlsProxy(app);
-registerSocket(io);
+  return { app, server, io, store };
+}
 
-app.get('*', (_, res) => {
-  res.sendFile(path.join(__dirname, '..', 'public', 'index.html'));
-});
-
-const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => {
-  console.log(`Server running on http://localhost:${PORT}`);
-});
+module.exports = { createServer };

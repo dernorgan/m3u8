@@ -1,334 +1,469 @@
-﻿const tabs = [...document.querySelectorAll('.tab')];
-const tabContents = [...document.querySelectorAll('.tab-content')];
-const roomPanel = document.getElementById('room-panel');
-const roomCodeLabel = document.getElementById('room-code-label');
-const statusText = document.getElementById('status-text');
-const memberCount = document.getElementById('member-count');
-const video = document.getElementById('video');
-const createForm = document.getElementById('create-form');
-const joinForm = document.getElementById('join-form');
-const copyRoomLinkButton = document.getElementById('copy-room-link');
+/* global Hls, io */
+
+/** Drift (seconds) above which a viewer jumps to the host position. */
+const HARD_SEEK_DRIFT = 1.5;
+/** Drift above which playback speed is adjusted until the viewer catches up. */
+const SOFT_SYNC_DRIFT = 0.15;
+const CATCH_UP_RATE = 0.05;
+/** Gives the player time to buffer after a jump before jumping again. */
+const HARD_SEEK_COOLDOWN_MS = 3000;
+const PAUSED_DRIFT = 0.3;
+
+const TICK_MS = 1000;
+const HOST_HEARTBEAT_MS = 5000;
+const HOST_DRIFT = 0.5;
+
+const CLOCK_SAMPLES = 5;
+const CLOCK_SYNC_INTERVAL_MS = 60 * 1000;
+const MAX_HLS_RECOVERIES = 5;
+
+const $ = (id) => document.getElementById(id);
+
+const ui = {
+  tabs: [...document.querySelectorAll('.tab')],
+  panels: [...document.querySelectorAll('.tab-content')],
+  createForm: $('create-form'),
+  joinForm: $('join-form'),
+  formMessage: $('form-message'),
+  roomPanel: $('room-panel'),
+  roomCode: $('room-code-label'),
+  copyLink: $('copy-room-link'),
+  startWatching: $('start-watching'),
+  status: $('status-text'),
+  role: $('role-label'),
+  members: $('member-count'),
+};
+const video = $('video');
 
 const state = {
   socket: null,
-  roomCode: '',
-  sourceUrl: '',
   hls: null,
+  roomCode: '',
   isHost: false,
-  lastSyncSentAt: 0,
-  lastSyncStatus: '',
-  lastSyncTime: 0,
-  lastRemoteSync: null,
-  lastLocalActionAt: 0,
+  /** Last playback state received from the server, or sent to it by the host. */
+  playback: null,
+  /** False until the initial room position has been applied to the player. */
+  ready: false,
+  clockOffset: 0,
+  lastSentAt: 0,
+  lastHardSeekAt: 0,
 };
 
-function switchTab(tabName) {
-  tabs.forEach((tab) => {
-    const isActive = tab.dataset.tab === tabName;
+const clientId = getClientId();
+
+/* Interface */
+
+function switchTab(name) {
+  ui.tabs.forEach((tab) => {
+    const isActive = tab.dataset.tab === name;
     tab.classList.toggle('active', isActive);
+    tab.setAttribute('aria-selected', String(isActive));
   });
-
-  tabContents.forEach((panel) => {
-    const isActive = panel.id === `${tabName}-panel`;
-    panel.classList.toggle('active', isActive);
+  ui.panels.forEach((panel) => {
+    panel.hidden = panel.id !== `${name}-panel`;
   });
+  showFormMessage('');
 }
 
-function updateStatus(text) {
-  statusText.textContent = text;
+function showFormMessage(text) {
+  ui.formMessage.textContent = text;
+  ui.formMessage.hidden = !text;
 }
 
-function updateMembers(count) {
-  memberCount.textContent = `${count} ${count === 1 ? 'person' : 'people'}`;
+function setStatus(text) {
+  ui.status.textContent = text;
 }
 
-function getVideoSyncState() {
-  return {
-    status: video.paused ? 'paused' : 'playing',
-    currentTime: Number(video.currentTime) || 0,
-  };
+function renderRoom({ code, members }) {
+  ui.roomCode.textContent = code;
+  ui.members.textContent = `${members} ${members === 1 ? 'person' : 'people'}`;
+  ui.role.textContent = state.isHost ? 'You control playback' : 'Host controls playback';
 }
 
-function applyRemoteState(payload) {
-  const roomState = payload?.state || payload || {};
-  const remoteStatus = roomState.status || 'paused';
-  const remoteTime = Number(roomState.currentTime) || 0;
-  const updatedAt = Number(roomState.updatedAt) || Date.now();
-  const elapsed = (Date.now() - updatedAt) / 1000;
-  const adjusted = remoteStatus === 'playing' ? remoteTime + elapsed : remoteTime;
-  const signature = `${remoteStatus}:${Math.round(adjusted * 10)}`;
+/* Clock */
 
-  if (state.lastRemoteSync && state.lastRemoteSync.signature === signature && Date.now() - state.lastRemoteSync.time < 800) {
+/** Identifies this tab, so the host keeps the role after a reload or reconnect. */
+function getClientId() {
+  const createId = () => Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(36)).join('');
+
+  try {
+    const id = sessionStorage.getItem('clientId') || createId();
+    sessionStorage.setItem('clientId', id);
+    return id;
+  } catch {
+    return createId();
+  }
+}
+
+/** Client clocks may be wrong by minutes, so all math uses the server clock. */
+async function syncClock() {
+  if (!state.socket.connected) {
     return;
   }
 
-  state.lastRemoteSync = { signature, time: Date.now() };
-  state.isHost = payload?.hostId === state.socket?.id;
+  let best = null;
 
-  if (roomState.status) {
-    updateStatus(roomState.status === 'playing' ? 'Playing' : 'Paused');
-  }
+  for (let i = 0; i < CLOCK_SAMPLES; i += 1) {
+    try {
+      const startedAt = performance.now();
+      const serverTime = await state.socket.timeout(3000).emitWithAck('time:sync');
+      const roundTrip = performance.now() - startedAt;
 
-  if (!video.src) {
-    return;
-  }
-
-  const localStatus = video.paused ? 'paused' : 'playing';
-
-  if (remoteStatus === 'playing' && localStatus !== 'playing') {
-    if (Math.abs(video.currentTime - adjusted) > 0.8) {
-      video.currentTime = adjusted;
+      if (!best || roundTrip < best.roundTrip) {
+        best = { roundTrip, offset: serverTime + roundTrip / 2 - Date.now() };
+      }
+    } catch {
+      break;
     }
-    video.play().catch(() => {});
+  }
+
+  if (best) {
+    state.clockOffset = best.offset;
+  }
+}
+
+function serverNow() {
+  return Date.now() + state.clockOffset;
+}
+
+function getExpectedTime({ status, currentTime, updatedAt }) {
+  const elapsed = status === 'playing' ? Math.max(0, serverNow() - updatedAt) / 1000 : 0;
+  const time = currentTime + elapsed;
+  return Number.isFinite(video.duration) ? Math.min(time, video.duration) : time;
+}
+
+/* Playback sync */
+
+async function play() {
+  try {
+    await video.play();
+    ui.startWatching.hidden = true;
+  } catch (error) {
+    // Browsers block playback with sound until the user interacts with the page.
+    if (error.name === 'NotAllowedError') {
+      ui.startWatching.hidden = false;
+    }
+  }
+}
+
+function setPlaybackRate(rate) {
+  if (video.playbackRate !== rate) {
+    video.playbackRate = rate;
+  }
+}
+
+function hardSeek(time) {
+  state.lastHardSeekAt = Date.now();
+  setPlaybackRate(1);
+  video.currentTime = time;
+}
+
+/** Brings the local player to the state dictated by the room. */
+function followRoom() {
+  const { playback } = state;
+
+  if (!playback || video.readyState < HTMLMediaElement.HAVE_METADATA) {
     return;
   }
 
-  if (remoteStatus === 'paused') {
-    if (Math.abs(video.currentTime - adjusted) > 0.8) {
-      video.currentTime = adjusted;
-    }
+  const expected = getExpectedTime(playback);
+  const drift = expected - video.currentTime;
+
+  if (playback.status === 'paused') {
+    ui.startWatching.hidden = true;
+    setPlaybackRate(1);
+
     if (!video.paused) {
       video.pause();
     }
+    if (Math.abs(drift) > PAUSED_DRIFT) {
+      hardSeek(expected);
+    }
     return;
   }
 
-  if (Math.abs(video.currentTime - adjusted) > 1.2) {
-    video.currentTime = adjusted;
+  const isWaitingForClick = !ui.startWatching.hidden;
+  const isFinished = video.ended && Math.abs(drift) < HARD_SEEK_DRIFT;
+
+  if (isWaitingForClick || isFinished) {
+    return;
+  }
+
+  if (Math.abs(drift) > HARD_SEEK_DRIFT) {
+    if (!video.seeking && Date.now() - state.lastHardSeekAt > HARD_SEEK_COOLDOWN_MS) {
+      hardSeek(expected);
+    }
+  } else if (Math.abs(drift) > SOFT_SYNC_DRIFT) {
+    setPlaybackRate(1 + Math.sign(drift) * CATCH_UP_RATE);
+  } else {
+    setPlaybackRate(1);
+  }
+
+  if (video.paused) {
+    play();
   }
 }
 
-function initSocket() {
+function applyInitialState() {
+  if (state.ready || !state.playback || video.readyState < HTMLMediaElement.HAVE_METADATA) {
+    return;
+  }
+
+  state.lastHardSeekAt = 0;
+  followRoom();
+  state.ready = true;
+}
+
+function getLocalPlayback() {
+  // While the host is buffering, the room waits for it.
+  const isPlaying = !video.paused && !video.ended && video.readyState > HTMLMediaElement.HAVE_CURRENT_DATA;
+
+  return {
+    status: isPlaying ? 'playing' : 'paused',
+    currentTime: video.currentTime,
+    updatedAt: serverNow(),
+  };
+}
+
+function sendPlayback() {
+  if (!state.isHost || !state.ready || !state.socket.connected) {
+    return;
+  }
+
+  state.playback = getLocalPlayback();
+  state.lastSentAt = Date.now();
+  state.socket.emit('room:state:update', state.playback);
+  renderPlaybackStatus();
+}
+
+function renderPlaybackStatus() {
+  setStatus(state.playback.status === 'playing' ? 'Playing' : 'Paused');
+}
+
+function tick() {
+  if (!state.roomCode || !state.ready) {
+    return;
+  }
+
+  if (!state.isHost) {
+    followRoom();
+    return;
+  }
+
+  const local = getLocalPlayback();
+  const hasChanged =
+    local.status !== state.playback.status ||
+    Math.abs(getExpectedTime(state.playback) - local.currentTime) > HOST_DRIFT;
+  const isHeartbeatDue = local.status === 'playing' && Date.now() - state.lastSentAt > HOST_HEARTBEAT_MS;
+
+  if (hasChanged || isHeartbeatDue) {
+    sendPlayback();
+  }
+}
+
+/* Connection */
+
+function joinSocketRoom() {
+  state.socket.emit('join-room', { roomCode: state.roomCode, clientId });
+}
+
+function handleRoomState(payload, { isJoin = false } = {}) {
+  if (payload?.code !== state.roomCode) {
+    return;
+  }
+
+  const wasHost = state.isHost;
+  state.isHost = payload.hostId === state.socket.id;
+  renderRoom(payload);
+
+  if (state.isHost && state.ready) {
+    // The host's own player is the source of truth, also after a reconnect.
+    if (isJoin || !wasHost) {
+      setPlaybackRate(1);
+      sendPlayback();
+    }
+    return;
+  }
+
+  state.playback = payload.state;
+  renderPlaybackStatus();
+
+  if (state.ready) {
+    followRoom();
+  } else {
+    applyInitialState();
+  }
+}
+
+function connect() {
   if (state.socket) {
+    if (state.socket.connected) {
+      joinSocketRoom();
+    }
     return;
   }
 
   state.socket = io();
+  state.socket.on('connect', async () => {
+    await syncClock();
+    joinSocketRoom();
+  });
+  state.socket.on('disconnect', () => setStatus('Connection lost. Reconnecting…'));
+  state.socket.on('room:joined', (payload) => handleRoomState(payload, { isJoin: true }));
+  state.socket.on('room:state', (payload) => handleRoomState(payload));
+  state.socket.on('room:error', ({ message }) => setStatus(message));
 
-  state.socket.on('connect', () => {
-    if (state.roomCode) {
-      state.socket.emit('join-room', { roomCode: state.roomCode });
-    }
+  setInterval(tick, TICK_MS);
+  setInterval(syncClock, CLOCK_SYNC_INTERVAL_MS);
+}
+
+/* Video source */
+
+function handleHlsErrors(hls) {
+  let recoveries = 0;
+
+  hls.on(Hls.Events.FRAG_BUFFERED, () => {
+    recoveries = 0;
   });
 
-  state.socket.on('room:joined', (payload) => {
-    if (!payload || payload.code !== state.roomCode) {
+  hls.on(Hls.Events.ERROR, (_, data) => {
+    if (!data.fatal) {
       return;
     }
 
-    state.isHost = payload.hostId === state.socket.id;
-    updateMembers(payload.members || 0);
-    roomCodeLabel.textContent = payload.code;
-  });
+    recoveries += 1;
+    const canRecover = recoveries <= MAX_HLS_RECOVERIES;
 
-  state.socket.on('room:state', (payload) => {
-    if (!payload || !payload.code || payload.code !== state.roomCode) {
-      return;
-    }
-
-    state.isHost = payload.hostId === state.socket.id;
-    updateMembers(payload.members || 0);
-    roomCodeLabel.textContent = payload.code;
-
-    if (payload.state) {
-      applyRemoteState(payload);
+    if (canRecover && data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+      hls.recoverMediaError();
+    } else if (canRecover && data.type === Hls.ErrorTypes.NETWORK_ERROR && hls.levels.length > 0) {
+      setTimeout(() => state.hls === hls && hls.startLoad(), 1000 * recoveries);
+    } else {
+      setStatus('Unable to load this .m3u8 video.');
     }
   });
-
-  state.socket.on('room:error', ({ message }) => {
-    updateStatus(message);
-    alert(message);
-  });
 }
 
-function stopHls() {
-  if (state.hls) {
-    state.hls.destroy();
-    state.hls = null;
-  }
+function loadSource(sourceUrl, startPosition) {
+  state.hls?.destroy();
+  state.hls = null;
 
-  video.removeAttribute('src');
-  video.load();
-}
+  const url = `/proxy/manifest?url=${encodeURIComponent(sourceUrl)}`;
 
-function toProxyUrl(url) {
-  return `/proxy/manifest?url=${encodeURIComponent(url)}`;
-}
-
-function loadSource(url) {
-  stopHls();
-  const proxiedUrl = toProxyUrl(url);
-
-  if (Hls.isSupported()) {
-    const hls = new Hls({
-      lowLatencyMode: false,
+  if (window.Hls?.isSupported()) {
+    state.hls = new Hls({
       backBufferLength: 90,
+      // Late joiners start downloading from the room position, not from zero.
+      startPosition: startPosition > 0 ? startPosition : -1,
     });
-
-    state.hls = hls;
-    hls.loadSource(proxiedUrl);
-    hls.attachMedia(video);
-    hls.on(Hls.Events.ERROR, (_, data) => {
-      if (data.fatal) {
-        updateStatus('Unable to load this .m3u8 video.');
-      }
-    });
-    return;
+    handleHlsErrors(state.hls);
+    state.hls.loadSource(url);
+    state.hls.attachMedia(video);
+  } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+    video.src = url;
+  } else {
+    setStatus('This browser does not support HLS streams.');
   }
-
-  if (video.canPlayType('application/vnd.apple.mpegurl')) {
-    video.src = proxiedUrl;
-    return;
-  }
-
-  updateStatus('This browser does not support HLS streams.');
 }
 
-function sendRoomState(force = false) {
-  if (!state.socket || !state.roomCode || !state.isHost) {
-    return;
-  }
+/* Rooms */
 
-  const snapshot = getVideoSyncState();
-  const now = Date.now();
-
-  if (now - state.lastLocalActionAt < 250 && !force) {
-    return;
-  }
-
-  state.lastLocalActionAt = now;
-
-  if (!force && now - state.lastSyncSentAt < 250 && state.lastSyncStatus === snapshot.status && Math.abs(state.lastSyncTime - snapshot.currentTime) < 0.35) {
-    return;
-  }
-
-  state.lastSyncSentAt = now;
-  state.lastSyncStatus = snapshot.status;
-  state.lastSyncTime = snapshot.currentTime;
-
-  state.socket.emit('room:state:update', {
-    roomCode: state.roomCode,
-    status: snapshot.status,
-    currentTime: snapshot.currentTime,
-  });
-}
-
-async function createRoom(sourceUrl) {
-  updateStatus('Creating room...');
-
-  const response = await fetch('/api/rooms', {
+async function postJson(url, body) {
+  const response = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ sourceUrl }),
+    body: JSON.stringify(body),
   });
-
-  const data = await response.json();
+  const data = await response.json().catch(() => ({}));
 
   if (!response.ok) {
-    updateStatus(data.error || 'Could not create room.');
-    return;
+    throw new Error(data.error || 'Something went wrong. Please try again.');
   }
 
-  const { room } = data;
-  state.sourceUrl = room.sourceUrl;
-  state.roomCode = room.code;
-  state.isHost = true;
-  roomPanel.classList.remove('hidden');
-  roomCodeLabel.textContent = room.code;
-  loadSource(room.sourceUrl);
-  initSocket();
-  state.socket.emit('join-room', { roomCode: room.code });
-  updateMembers(room.members || 0);
-  updateStatus('Room ready');
+  return data;
 }
 
-async function joinByCode(roomCode) {
-  const response = await fetch('/api/rooms/join', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ roomCode }),
-  });
-
-  const data = await response.json();
-
-  if (!response.ok) {
-    updateStatus(data.error || 'Room not found.');
-    return;
-  }
-
-  const { room } = data;
-  state.sourceUrl = room.sourceUrl;
-  state.roomCode = room.code;
-  state.isHost = false;
-  roomPanel.classList.remove('hidden');
-  roomCodeLabel.textContent = room.code;
-  loadSource(room.sourceUrl);
-  initSocket();
-  state.socket.emit('join-room', { roomCode: room.code });
-  updateMembers(room.members || 0);
-  updateStatus('Joined room');
+function getRoomLink() {
+  return `${window.location.origin}/?room=${state.roomCode}`;
 }
 
-tabs.forEach((tab) => {
-  tab.addEventListener('click', () => switchTab(tab.dataset.tab));
-});
+function openRoom(room) {
+  Object.assign(state, { roomCode: room.code, isHost: false, playback: null, ready: false });
 
-createForm.addEventListener('submit', async (event) => {
+  ui.roomPanel.hidden = false;
+  ui.startWatching.hidden = true;
+  renderRoom(room);
+  setStatus('Connecting…');
+  window.history.replaceState(null, '', getRoomLink());
+
+  loadSource(room.sourceUrl, getExpectedTime(room.state));
+  connect();
+}
+
+async function enterRoom(form, url, body) {
+  const button = form.querySelector('button[type="submit"]');
+  button.disabled = true;
+  showFormMessage('');
+
+  try {
+    const { room } = await postJson(url, body);
+    openRoom(room);
+  } catch (error) {
+    showFormMessage(error instanceof TypeError ? 'Server is unavailable. Please try again.' : error.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function joinRoom(roomCode) {
+  return enterRoom(ui.joinForm, '/api/rooms/join', { roomCode });
+}
+
+async function copyRoomLink() {
+  const link = getRoomLink();
+
+  try {
+    await navigator.clipboard.writeText(link);
+    setStatus('Room link copied');
+  } catch {
+    // The clipboard API is only available over HTTPS and on localhost.
+    window.prompt('Copy the room link:', link);
+  }
+}
+
+/* Events */
+
+ui.tabs.forEach((tab) => tab.addEventListener('click', () => switchTab(tab.dataset.tab)));
+
+ui.createForm.addEventListener('submit', (event) => {
   event.preventDefault();
-  const formData = new FormData(createForm);
-  const sourceUrl = String(formData.get('sourceUrl') || '').trim();
-
-  if (!sourceUrl) {
-    updateStatus('Add a .m3u8 URL.');
-    return;
-  }
-
-  await createRoom(sourceUrl);
+  enterRoom(ui.createForm, '/api/rooms', { sourceUrl: ui.createForm.elements.sourceUrl.value.trim() });
 });
 
-joinForm.addEventListener('submit', async (event) => {
+ui.joinForm.addEventListener('submit', (event) => {
   event.preventDefault();
-  const roomCode = document.getElementById('room-code').value.trim();
-
-  if (!roomCode) {
-    updateStatus('Add the room code.');
-    return;
-  }
-
-  await joinByCode(roomCode);
+  joinRoom(ui.joinForm.elements.roomCode.value.trim());
 });
 
-copyRoomLinkButton.addEventListener('click', async () => {
-  const roomLink = `${window.location.origin}?room=${state.roomCode}`;
-  await navigator.clipboard.writeText(roomLink);
-  updateStatus('Room link copied');
-});
+ui.copyLink.addEventListener('click', copyRoomLink);
 
-video.addEventListener('play', () => {
-  sendRoomState(true);
-});
+ui.startWatching.addEventListener('click', () => {
+  ui.startWatching.hidden = true;
 
-video.addEventListener('pause', () => {
-  sendRoomState(true);
-});
-
-video.addEventListener('seeked', () => {
-  sendRoomState(true);
-});
-
-video.addEventListener('timeupdate', () => {
-  if (!video.paused && Math.abs((Number(video.currentTime) || 0) - state.lastSyncTime) > 1.2) {
-    sendRoomState();
+  if (state.isHost) {
+    play();
+  } else {
+    followRoom();
   }
 });
 
-window.addEventListener('load', () => {
-  const params = new URLSearchParams(window.location.search);
-  const roomCode = params.get('room');
+video.addEventListener('loadedmetadata', applyInitialState);
+['playing', 'pause', 'seeked', 'waiting', 'ended'].forEach((name) => video.addEventListener(name, sendPlayback));
 
-  if (roomCode) {
-    switchTab('join');
-    document.getElementById('room-code').value = roomCode;
-    joinByCode(roomCode);
-  }
-});
+const invitedRoom = new URLSearchParams(window.location.search).get('room');
+
+if (invitedRoom) {
+  switchTab('join');
+  ui.joinForm.elements.roomCode.value = invitedRoom;
+  joinRoom(invitedRoom);
+}

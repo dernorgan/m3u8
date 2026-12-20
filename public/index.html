@@ -3,28 +3,76 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>WatchTogether</title>
-    <link rel="stylesheet" href="/styles.css" />
-    <script src="/index.js" defer></script>
+    <meta name="description" content="Watch synchronized video together with a shared .m3u8 link" />
+    <title>SyncStream</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="https://cdn.jsdelivr.net/npm/hls.js@1.5.20/dist/hls.min.js" integrity="sha384-V5ruNBgmYcC3SJRUQeNykAAAgde5gOFq/Hu0CZj7bygDP0yRIhkvX8+w0u/7mRvr" crossorigin="anonymous"></script>
+    <script defer src="https://cdn.socket.io/4.8.1/socket.io.min.js" integrity="sha384-mkQ3/7FUtcGyoppY6bz/PORYoGqOl7/aSUMn2ymDOJcapfS6PHqxhRTMh1RR0Q6+" crossorigin="anonymous"></script>
+    <script defer src="/app.js"></script>
   </head>
   <body>
-    <main class="shell">
-      <section class="card">
-        <p class="eyebrow">WatchTogether</p>
-        <h1>Start a synchronized room</h1>
-        <form id="room-form" autocomplete="off">
-          <label for="video-url">M3U8 video URL</label>
-          <input
-            id="video-url"
-            name="videoUrl"
-            type="url"
-            placeholder="https://example.com/video/movie.m3u8"
-            required
-          />
-          <button type="submit">Create room</button>
-        </form>
-        <p id="error-message" class="error" aria-live="polite"></p>
-      </section>
-    </main>
+    <div class="page">
+      <header class="header">
+        <div>
+          <p class="eyebrow">watch together</p>
+          <h1>SyncStream</h1>
+        </div>
+        <div class="chip">private room</div>
+      </header>
+
+      <main class="layout">
+        <section class="panel">
+          <div class="tabs" role="tablist">
+            <button type="button" class="tab active" role="tab" aria-selected="true" aria-controls="create-panel" data-tab="create">Create room</button>
+            <button type="button" class="tab" role="tab" aria-selected="false" aria-controls="join-panel" data-tab="join">Join room</button>
+          </div>
+
+          <div class="tab-content" id="create-panel" role="tabpanel">
+            <form id="create-form" class="form">
+              <label>
+                <span>.m3u8 URL</span>
+                <input name="sourceUrl" type="url" placeholder="https://example.com/movie.m3u8" required class="input" />
+              </label>
+              <button type="submit" class="submit submit-create">Create room</button>
+            </form>
+          </div>
+
+          <div class="tab-content" id="join-panel" role="tabpanel" hidden>
+            <form id="join-form" class="form">
+              <label>
+                <span>Room code</span>
+                <input name="roomCode" type="text" maxlength="6" placeholder="ABCD12" autocomplete="off" required class="input input-code" />
+              </label>
+              <button type="submit" class="submit submit-join">Join room</button>
+            </form>
+          </div>
+
+          <p id="form-message" class="form-message" role="alert" hidden></p>
+        </section>
+
+        <section class="panel" id="room-panel" hidden>
+          <div class="room-header">
+            <div>
+              <p class="eyebrow eyebrow-accent">Room</p>
+              <h2 id="room-code-label">—</h2>
+            </div>
+            <button type="button" class="button" id="copy-room-link">Copy link</button>
+          </div>
+
+          <div class="player">
+            <video id="video" controls playsinline></video>
+            <button type="button" class="player-overlay" id="start-watching" hidden>▶ Click to start watching</button>
+          </div>
+
+          <div class="room-footer">
+            <span id="status-text" role="status">Waiting for room state</span>
+            <span class="badges">
+              <span class="badge" id="role-label"></span>
+              <span class="badge" id="member-count">0 people</span>
+            </span>
+          </div>
+        </section>
+      </main>
+    </div>
   </body>
 </html>
