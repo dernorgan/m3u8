@@ -1,16 +1,8 @@
-# SyncStream
+# WatchTogether
 
-Watch synchronized video together with a shared `.m3u8` link.
+A simple synchronized `.m3u8` video room using Node.js and WebSockets.
 
-## Features
-
-- Create a room with a `.m3u8` URL
-- Join a room by code
-- Watch the same video stream in the same room
-- Play/pause/seek sync across connected clients
-- No database, no accounts, no chat, no profiles
-
-## Run locally
+## Run
 
 ```bash
 npm install
@@ -19,10 +11,22 @@ npm start
 
 Then open:
 
-- http://localhost:3000
+- http://localhost:3000/
+
+## Features
+
+- Create a room by entering an `.m3u8` URL
+- Get a unique room link
+- Join the room from another browser/device
+- Host controls playback for all viewers
+- WebSocket synchronization for play, pause, seek, and playback speed
+- Late joiners start at the current position; small drift is corrected smoothly
+- Automatic reconnect after a connection loss
+- Local in-memory room state without a database
 
 ## Notes
 
-- Rooms are stored in memory only.
-- Restarting the server clears all rooms.
-- This is intended as a lightweight room-based streaming experience.
+- The server keeps room state in memory only. An empty room is paused and removed after 5 minutes.
+- When the host leaves, the next participant in join order becomes the host.
+- The `.m3u8` stream is loaded directly in the browser with `hls.js`.
+- The server is not proxying video data.

@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>WatchTogether room</title>
+    <link rel="stylesheet" href="/styles.css" />
+    <script
+      src="https://cdn.jsdelivr.net/npm/hls.js@1.5.20/dist/hls.min.js"
+      integrity="sha384-V5ruNBgmYcC3SJRUQeNykAAAgde5gOFq/Hu0CZj7bygDP0yRIhkvX8+w0u/7mRvr"
+      crossorigin="anonymous"
+      defer
+    ></script>
+    <script src="/room.js" defer></script>
+  </head>
+  <body>
+    <main class="room-shell">
+      <header class="room-header">
+        <div>
+          <p class="eyebrow">Room</p>
+          <h1 id="room-title">Loading…</h1>
+        </div>
+        <button id="copy-room-link" type="button" class="secondary">Copy room link</button>
+      </header>
+
+      <div id="room-status" class="status" aria-live="polite">Connecting…</div>
+
+      <div class="player-frame">
+        <video id="video" controls playsinline></video>
+        <button id="start-button" class="start-button" type="button" hidden>▶ Start watching</button>
+      </div>
+    </main>
+  </body>
+</html>
